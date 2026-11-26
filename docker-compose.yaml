@@ -1,0 +1,33 @@
+name: ${PRJ_NAME:?}
+
+networks:
+  net_outbound:
+    external: true
+
+services:
+  app-1:
+    image: ${DEPLOY_IMAGE:?}
+    container_name: ${PRJ_NAME:?}
+    restart: unless-stopped
+    stop_grace_period: 10s
+    networks:
+      - net_outbound
+    environment:
+      TZ: Asia/Seoul
+      DOCKER_API_URL: unix:///var/run/docker.sock
+      LOG_LEVEL: INFO
+      NOTION_API_KEY: ${NOTION_API_KEY:?}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /docker/d2n/config:/app/config
+      - /docker/d2n/logs:/app/logs
+      - /docker/d2n/data:/app/data
+    labels:
+      d2n.enabled: 'true'
+      d2n.database: 'Jenkins'
+      com.centurylinklabs.watchtower.enable: 'false'
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'

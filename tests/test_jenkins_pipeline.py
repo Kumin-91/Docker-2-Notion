@@ -1,10 +1,15 @@
-"""Verify that test-container failures actually stop the Jenkins shell step."""
+"""Verify the Jenkins shell stages and Compose deployment inputs."""
+
 import os
 import re
 import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
+
+
+_REPO = Path(__file__).resolve().parents[1]
 
 
 def _stage_script(pipeline, stage):
@@ -14,105 +19,84 @@ def _stage_script(pipeline, stage):
         re.S,
     )
     assert match is not None
-    return match.group(1).replace("\\\\", "\\")
+    return match.group(1).replace("\\\n", "")
 
 
 @pytest.mark.parametrize("container_exit, expected_success", [(0, True), (1, False), (2, False)])
 def test_test_stage_checks_container_exit_status(tmp_path, container_exit, expected_success):
-    pipeline = Path("Jenkinsfile").read_text()
+    pipeline = (_REPO / "Jenkinsfile").read_text()
     script = _stage_script(pipeline, "Test")
     fake_docker = tmp_path / "docker"
     fake_docker.write_text(
         '#!/bin/sh\n'
         'printf "%s\\n" "$*" >> "$D2N_TEST_COMMANDS"\n'
-        'if [ "$1" = "inspect" ]; then\n'
-        f'  echo {container_exit}\n'
-        'fi\n'
-        'exit 0\n'
+        'case "$1" in\n'
+        '    create) echo test-container-id ;;\n'
+        f'    inspect) echo {container_exit} ;;\n'
+        'esac\n'
     )
     fake_docker.chmod(0o755)
     result = subprocess.run(
-        ["/bin/sh", "-e", "-c", script], capture_output=True, text=True,
+        ["/bin/sh", "-e", "-c", script], capture_output=True, text=True, timeout=5,
         env={
-            **os.environ, "PATH": str(tmp_path), "NETWORK": "ci-outbound",
-            "TEST_CONTAINER": "test-env-d2n", "TEST_IMAGE": "python:3.14-trixie",
+            **os.environ, "PATH": str(tmp_path), "TEST_IMAGE": "python:3.14-trixie",
             "D2N_TEST_COMMANDS": str(tmp_path / "commands.txt"),
         },
     )
     assert (result.returncode == 0) is expected_success
     commands = (tmp_path / "commands.txt").read_text().splitlines()
-    create = next(command for command in commands if command.startswith("create "))
-    assert "--network ci-outbound" in create
+    assert commands[0].startswith(
+        "create --env TEST_REQUIREMENTS --env MYPY_TARGETS --workdir /workspace python:3.14-trixie "
+    )
+    assert commands[-4:] == [
+        "cp . test-container-id:/workspace/",
+        "start --attach test-container-id",
+        "inspect --format {{.State.ExitCode}} test-container-id",
+        "rm -f test-container-id",
+    ]
 
 
-def test_docker_build_stage_uses_configured_network(tmp_path):
-    pipeline = Path("Jenkinsfile").read_text()
-    script = _stage_script(pipeline, "Docker build")
+def test_docker_build_stage_uses_registry_tag_and_build_metadata(tmp_path):
+    pipeline = (_REPO / "Jenkinsfile").read_text()
+    script = _stage_script(pipeline, "Build Docker image")
     fake_docker = tmp_path / "docker"
     fake_docker.write_text(
         '#!/bin/sh\n'
-        'if [ "$1" = build ]; then [ "$DOCKER_BUILDKIT" = 0 ] || exit 2; fi\n'
-        'printf "%s\\n" "$*"\n'
+        '[ "$DOCKER_BUILDKIT" = 1 ] || exit 2\n'
+        'printf "%s\\n" "$@"\n'
     )
     fake_docker.chmod(0o755)
 
     result = subprocess.run(
-        ["/bin/sh", "-e", "-c", script], capture_output=True, text=True,
+        ["/bin/sh", "-e", "-c", script], capture_output=True, text=True, timeout=5,
         env={
-            **os.environ, "PATH": str(tmp_path), "NETWORK": "ci-outbound", "DOCKER_BUILDKIT": "1",
-            "PROJECT_NAME": "d2n", "IMAGE_TAG": "stable-42",
+            **os.environ, "PATH": str(tmp_path), "DOCKER_BUILDKIT": "1",
+            "DEPLOY_IMAGE": "registry.example/d2n:build-42",
+            "BUILD_TIMESTAMP": "2026-11-26T09:00:00Z", "BUILD_NUMBER": "42",
         },
     )
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [
-        "build --network ci-outbound -t d2n:stable-42 .",
-        "tag d2n:stable-42 d2n:latest",
+        "build", "--build-arg", "BUILD_TIMESTAMP=2026-11-26T09:00:00Z",
+        "--build-arg", "BUILD_NUMBER=42", "--tag", "registry.example/d2n:build-42", ".",
     ]
 
 
-@pytest.mark.parametrize("health", ["healthy", "unhealthy"])
-def test_deployment_checks_new_container_and_mounts_socket_read_only(tmp_path, health):
-    pipeline = Path("Jenkinsfile").read_text()
-    socket_mount = "--volume=/var/run/docker.sock:/var/run/docker.sock:ro"
-    config_mount = f"--volume={tmp_path / 'host dir'}/config:/app/config"
-    assert f"'{socket_mount}'" in pipeline
-    assert "'--env=NOTION_API_KEY'" in pipeline
-    fake_docker = tmp_path / "docker"
-    fake_docker.write_text(
-        '#!/bin/sh\n'
-        'case "$1" in\n'
-        '    container) exit 1 ;;\n'
-        '    run) printf "%s\\n" "$@" > "$D2N_TEST_COMMANDS"; echo new-container-id ;;\n'
-        '    inspect) [ "$3" = "new-container-id" ] || exit 2; echo "running $D2N_TEST_HEALTH 0" ;;\n'
-        '    *) exit 2 ;;\n'
-        'esac\n'
-    )
-    fake_docker.chmod(0o755)
-    env = {
-        **os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "NETWORK": "ci-outbound",
-        "PROJECT_NAME": "d2n", "IMAGE_TAG": "stable-42", "DOCKER_STOP_TIMEOUT": "10",
-        "APP_DOCKER_ARGS": "\n".join((socket_mount, config_mount, "--env=NOTION_API_KEY")),
-        "NOTION_API_KEY": "fake-test-token",
-        "TZ": "Asia/Seoul", "D2N_DATABASE": "Jenkins",
-        "D2N_TEST_COMMANDS": str(tmp_path / "commands.txt"),
-        "D2N_TEST_HEALTH": health,
-    }
-    deploy = subprocess.run(
-        ["/bin/sh", "-e", "-c", _stage_script(pipeline, "Deploy")],
-        capture_output=True, text=True, check=True, env=env,
-    )
-    result = subprocess.run(
-        ["/bin/sh", "-e", "-c", _stage_script(pipeline, "Verify new docker container")],
-        capture_output=True, text=True,
-        env={**env, "DEPLOYED_CONTAINER_ID": deploy.stdout.strip()},
-    )
-    assert (result.returncode == 0) is (health == "healthy"), result.stderr
-    if health == "unhealthy":
-        assert "running unhealthy 0" in result.stderr
-    args = (tmp_path / "commands.txt").read_text().splitlines()
-    assert args[0] == "run"
-    assert socket_mount in args
-    assert config_mount in args
-    assert "--env=NOTION_API_KEY" in args
-    assert "fake-test-token" not in "\n".join(args)
+def test_portainer_deploy_passes_notion_credential_and_mounts_socket_read_only():
+    pipeline = (_REPO / "Jenkinsfile").read_text()
+    assert "NOTION_API_KEY_CREDENTIAL_ID = 'NOTION_API_KEY'" in pipeline
+    deploy = pipeline.split("stage('Deploy via Portainer')", 1)[1].split("\n    post {", 1)[0]
+    assert "credentialsId: env.NOTION_API_KEY_CREDENTIAL_ID, variable: 'NOTION_API_KEY'" in deploy
+    assert "stackName: env.PRJ_NAME" in deploy
+    assert "stackFileContent: readFile('docker-compose.yaml')" in deploy
+    assert re.findall(r"(?m)^\s+\|(.+)$", deploy) == [
+        "PRJ_NAME=${env.PRJ_NAME}",
+        "DEPLOY_IMAGE=${env.DEPLOY_IMAGE}",
+        "NOTION_API_KEY",
+    ]
+
+    config = yaml.safe_load((_REPO / "docker-compose.yaml").read_text())
+    service = config["services"]["app-1"]
+    assert service["environment"]["NOTION_API_KEY"] == "${NOTION_API_KEY:?}"
+    assert "/var/run/docker.sock:/var/run/docker.sock:ro" in service["volumes"]

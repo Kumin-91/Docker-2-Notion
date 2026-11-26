@@ -77,7 +77,7 @@
 
 ### 2. 호스트 설정 파일 준비
 
-* Jenkinsfile의 기본 호스트 경로는 `/docker/d2n`입니다. Docker 호스트에 설정·로그·데이터 디렉토리를 준비합니다.
+* Compose의 기본 호스트 경로는 `/docker/d2n`입니다. Docker 호스트에 설정·로그·데이터 디렉토리를 준비합니다.
 
 * `config/` 디렉토리에 있는 `config.yaml.example` 파일을 복사하여 실제 설정 파일을 작성하면 더 쉽습니다.
 
@@ -99,20 +99,18 @@
         database_id: "SU_DATABASE_ID_HERE"
   ```
 
-### 3. Jenkins로 배포
+### 3. Jenkins와 Portainer로 배포
 
-* Jenkins에 Notion API 토큰을 Secret text 자격 증명 `D2N_NOTION_API_KEY`로 등록합니다. Discord 알림에는 `DISCORD_METATRON` 자격 증명을 사용합니다.
+* Jenkins에 Notion API 토큰을 Secret text 자격 증명 `NOTION_API_KEY`로 등록합니다. Discord 알림에는 `DISCORD_METATRON` 자격 증명을 사용합니다.
+* Jenkins는 `worker-general`에서 테스트와 이미지 빌드를 실행하고, `build-<빌드 번호>`와 `latest` 태그를 Registry에 푸시합니다.
+* Portainer는 해당 빌드 이미지로 `d2n` Compose 스택을 배포합니다. 컨테이너는 운영 호스트의 `net_outbound`를 사용합니다. 배포 후 컨테이너 상태는 Portainer에서 확인할 수 있습니다.
 
-* Jenkins 작업을 실행하면 `Jenkinsfile`이 테스트, 이미지 빌드, 컨테이너 교체, 헬스체크를 수행합니다. 테스트·빌드·배포에는 Docker 호스트에 구성된 `net_outbound` 네트워크를 사용하며, 이미지 빌드에는 Docker 레거시 빌더가 필요합니다.
-
-* Jenkins가 컨테이너에 전달하는 환경 변수는 다음과 같습니다.
-
-  | 환경 변수 | 설명 | Jenkins 설정 |
+  | 환경 변수 | 설명 | 공급 위치 |
   | --- | --- | --- |
-  | `NOTION_API_KEY` | Notion API 토큰 | `D2N_NOTION_API_KEY` 자격 증명 |
-  | `DOCKER_API_URL` | Docker API 주소 | `unix:///var/run/docker.sock` |
-  | `LOG_LEVEL` | 로그 레벨 | `INFO` |
-  | `TZ` | 타임존 | `Asia/Seoul` |
+  | `NOTION_API_KEY` | Notion API 토큰 | Jenkins Secret text 자격 증명 `NOTION_API_KEY` |
+  | `DOCKER_API_URL` | Docker API 주소 | Compose의 `unix:///var/run/docker.sock` |
+  | `LOG_LEVEL` | 로그 레벨 | Compose의 `INFO` |
+  | `TZ` | 타임존 | Compose의 `Asia/Seoul` |
 
 ## 🏗 프로젝트 구조
 

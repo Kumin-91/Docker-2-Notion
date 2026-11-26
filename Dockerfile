@@ -25,6 +25,12 @@ RUN apt-get update && apt-get install -y ca-certificates tzdata && rm -rf /var/l
 
 COPY --from=builder /app/dist/Docker-2-Notion .
 
+ARG BUILD_TIMESTAMP=NULL
+ARG BUILD_NUMBER=NULL
+
+LABEL build.date="${BUILD_TIMESTAMP}" \
+      build.number="${BUILD_NUMBER}"
+
 ENV TZ=Asia/Seoul
 ENV LOG_LEVEL=INFO
 
