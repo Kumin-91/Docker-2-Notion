@@ -63,21 +63,26 @@ class SyncService:
                 job.due = self.clock()
 
     def submit(self, container: DockerContainerInfo, database_id: str | None = None) -> None:
+        if self._queue_job(container, database_id):
+            self.state.save()
+
+    def _queue_job(self, container: DockerContainerInfo, database_id: str | None = None) -> bool:
+        """Enqueue in memory so reconciliation can persist the snapshot as a batch."""
         if not container.d2n_enabled or container.compose_temporary:
-            return
+            return False
         db = normalize_database_id(database_id or self.settings.resolve_db_id(container.d2n_database))
         key = identity(db, container.name)
         job = self.state.jobs.get(key)
         if job is not None and job.cleanup_page_id is not None:
             if container.status == NotionStatus.REMOVED:
-                return  # Keep the already verified, page-specific removal.
+                return False  # Keep the already verified, page-specific removal.
             job = None  # The name is back in use, so the normal job takes over.
         if job is None:
             self.state.jobs[key] = SyncJob(db, container, due=self.clock())
         else:
             # Preserve backoff and unknown creation results across newer events.
             job.container = container
-        self.state.save()
+        return True
 
     def submit_event(self, event: dict[str, Any]) -> None:
         actor = event.get("Actor")
@@ -145,14 +150,15 @@ class SyncService:
         ):
             return
         self.submit(current)
-        self._schedule_compose_cleanup(old_name, current)
+        if self._schedule_compose_cleanup(old_name, current):
+            self.state.save()
 
-    def _schedule_compose_cleanup(self, old_name: str, current: DockerContainerInfo) -> None:
+    def _schedule_compose_cleanup(self, old_name: str, current: DockerContainerInfo) -> bool:
         if (
             not current.d2n_enabled or current.compose_temporary
             or not is_compose_temporary_name(old_name, current.name, current.compose_replace_label)
         ):
-            return
+            return False
         db = normalize_database_id(self.settings.resolve_db_id(current.d2n_database))
         key = identity(db, old_name)
         entry = self.state.managed.get(key)
@@ -162,17 +168,17 @@ class SyncService:
             or entry.container.status == NotionStatus.REMOVED
             or (final_entry is not None and final_entry.page_id == entry.page_id)
         ):
-            return
+            return False
         job = self.state.jobs.get(key)
         if job is not None and (job.uncertain or job.cleanup_page_id is not None):
-            return
+            return False
         removed = replace(entry.container, status=NotionStatus.REMOVED)
         if job is None:
             self.state.jobs[key] = SyncJob(db, removed, due=self.clock(), cleanup_page_id=entry.page_id)
         else:
             job.container = removed
             job.cleanup_page_id = entry.page_id
-        self.state.save()
+        return True
 
     def request_snapshot(self) -> None:
         self.snapshot_due = self.clock()
@@ -188,20 +194,26 @@ class SyncService:
         snapshot = self.docker.snapshot()
         live_by_id = {container.container_id: container for container in snapshot.containers}
         live_names = {container.name for container in snapshot.containers}
-        for container in snapshot.containers:
-            self.submit(container)
-        for entry in self.state.managed.values():
-            previous = entry.container
-            if previous.name in live_names or previous.status == NotionStatus.REMOVED:
-                continue
-            current = live_by_id.get(previous.container_id)
-            if current is not None:
-                self._schedule_compose_cleanup(previous.name, current)
-            elif previous.container_id not in snapshot.container_ids:
-                self.submit(
-                    replace(previous, status=NotionStatus.REMOVED, ip="", port=""),
-                    database_id=entry.database_id,
-                )
+        changed = False
+        try:
+            for container in snapshot.containers:
+                changed = self._queue_job(container) or changed
+            for entry in self.state.managed.values():
+                previous = entry.container
+                if previous.name in live_names or previous.status == NotionStatus.REMOVED:
+                    continue
+                current = live_by_id.get(previous.container_id)
+                if current is not None:
+                    changed = self._schedule_compose_cleanup(previous.name, current) or changed
+                elif previous.container_id not in snapshot.container_ids:
+                    changed = self._queue_job(
+                        replace(previous, status=NotionStatus.REMOVED, ip="", port=""),
+                        database_id=entry.database_id,
+                    ) or changed
+        finally:
+            # Preserve already enqueued jobs if processing a later entry fails.
+            if changed:
+                self.state.save()
 
     def _refresh(self, job: SyncJob) -> DockerContainerInfo | None:
         name = job.container.name

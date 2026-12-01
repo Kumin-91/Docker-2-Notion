@@ -26,6 +26,7 @@ T = TypeVar("T")
 _MAX_RETRIES = 4
 _BASE_DELAY = 1.0   # 초
 _MAX_DELAY = 30.0   # 초
+_RICH_TEXT_LIMIT = 2000
 
 
 class PageNotFoundError(Exception):
@@ -71,10 +72,13 @@ def retry_after_seconds(exc: Exception) -> float:
 
 
 def _rich_text(value: str) -> dict[str, Any]:
-    """rich_text 속성 빌더. 빈 값은 빈 배열로 보내 속성을 비웁니다."""
-    if not value:
-        return {"rich_text": []}
-    return {"rich_text": [{"text": {"content": value}}]}
+    """Split text at Notion's 2,000-character limit; empty values clear the property."""
+    return {
+        "rich_text": [
+            {"text": {"content": value[start:start + _RICH_TEXT_LIMIT]}}
+            for start in range(0, len(value), _RICH_TEXT_LIMIT)
+        ]
+    }
 
 
 class NotionClient:

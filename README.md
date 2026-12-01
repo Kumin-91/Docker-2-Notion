@@ -156,7 +156,7 @@
 
 * **운영:** D2N은 같은 Docker 데몬·Notion DB에 하나만 실행하세요. 배포 시 `data` 볼륨을 유지하고 `sync-state.v1.json`을 임의로 삭제하지 마세요.
 
-* **Docker Healthcheck:** 루프 정지나 Docker 연결 실패가 약 3분 지속되면 `unhealthy`입니다. Notion 재시도는 판정에서 제외하며, `unhealthy`만으로 자동 재시작하지 않습니다. Jenkins는 새 컨테이너의 `healthy`를 기본값 기준 최대 5분 기다립니다.
+* **Docker Healthcheck:** 루프 정지나 Docker 연결 실패가 약 3분 지속되면 `unhealthy`입니다. Notion 재시도는 판정에서 제외하며, `unhealthy`만으로 자동 재시작하지 않습니다. Jenkins는 Portainer의 배포 요청 수락까지 확인합니다. 새 컨테이너의 상태는 Portainer에서 확인하세요.
 
 * **Docker 소켓:** `:ro`로 마운트합니다. 소켓을 통한 Docker API 쓰기 요청까지 차단하는 설정은 아닙니다.
 

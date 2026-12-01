@@ -14,10 +14,6 @@ pipeline {
         DOCKER_IMAGE = "${env.REGISTRY_HOST}/${PRJ_NAME}"
         DEPLOY_IMAGE = "${DOCKER_IMAGE}:build-${env.BUILD_NUMBER}"
 
-        TEST_IMAGE = 'python:3.14-trixie'
-        TEST_REQUIREMENTS = 'requirements-dev.txt'
-        MYPY_TARGETS = 'main.py src config'
-
         NOTION_API_KEY_CREDENTIAL_ID = 'NOTION_API_KEY'
     }
 
@@ -25,25 +21,42 @@ pipeline {
         stage('Test') {
             steps {
                 sh '''
-                    test_container=$(docker create \
-                        --env TEST_REQUIREMENTS --env MYPY_TARGETS \
-                        --workdir /workspace \
-                        "$TEST_IMAGE" /bin/sh -ec '
-                            python -m venv .venv
-                            . .venv/bin/activate
-                            pip install --no-cache-dir -r "$TEST_REQUIREMENTS"
-                            pytest
-                            set -f
-                            # MYPY_TARGETS is a space-separated list of paths.
-                            # shellcheck disable=SC2086
-                            mypy $MYPY_TARGETS
-                        ')
-                    trap 'docker rm -f "$test_container" >/dev/null || true' EXIT
+                    # 0. Configure project-specific test settings.
+                    TEST_IMAGE='python:3.14-trixie'
+                    TEST_REQUIREMENTS='requirements-dev.txt'
+                    MYPY_TARGETS='main.py src config'
+                    export TEST_REQUIREMENTS MYPY_TARGETS
+
+                    # 1. Archive the checked-out commit and set up cleanup.
+                    source_archive=$(mktemp "${TMPDIR:-/tmp}/jenkins-source.XXXXXXXX")
+                    test_container=''
+                    cleanup() {
+                        rm -f "$source_archive" || true
+                        if [ -n "$test_container" ]; then
+                            docker rm -f "$test_container" >/dev/null || true
+                        fi
+                    }
+                    trap cleanup EXIT
                     trap 'exit 130' INT
                     trap 'exit 143' TERM
 
-                    docker cp . "$test_container:/workspace/"
+                    git archive --format=tar --output="$source_archive" HEAD
+
+                    # 2. Prepare the test container.
+                    test_container=$(docker create --workdir /workspace \
+                        --env TEST_REQUIREMENTS --env MYPY_TARGETS "$TEST_IMAGE" /bin/sh -ec '
+                            tar -xf /tmp/source.tar
+                            python -m venv .venv
+                            .venv/bin/pip install --no-cache-dir -r "$TEST_REQUIREMENTS"
+                            .venv/bin/pytest
+                            .venv/bin/mypy $MYPY_TARGETS
+                        ')
+
+                    # 3. Copy the archive and run the checks.
+                    docker cp "$source_archive" "$test_container:/tmp/source.tar"
                     docker start --attach "$test_container"
+
+                    # 4. Check the container exit code.
                     exit_code=$(docker inspect --format '{{.State.ExitCode}}' "$test_container")
                     test "$exit_code" -eq 0
                 '''

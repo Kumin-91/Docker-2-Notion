@@ -357,6 +357,36 @@ def test_offline_deletion_is_reconciled_from_persistent_history(harness):
     assert h.state.managed[identity("db-a", "web")].container.status == "removed"
 
 
+def test_snapshot_saves_all_changes_once_with_existing_uncertain_job(harness, monkeypatch):
+    h = harness
+    h.service.submit(h.container)
+    key = identity("db-a", h.container.name)
+    h.state.jobs[key].uncertain = True
+    h.state.jobs[key].due = h.now[0] + 30
+    missing = replace(h.container, name="missing", container_id="missing-id")
+    h.state.managed[identity("db-a", missing.name)] = ManagedContainer("db-a", missing, "missing-page")
+    h.state.save()
+    other = replace(h.container, name="other", container_id="other-id")
+    h.docker.snapshot.return_value = DockerSnapshot(
+        {h.container.container_id, other.container_id}, [h.container, other],
+    )
+    saves = []
+    save = h.state.save
+
+    def record_save():
+        saves.append(1)
+        save()
+
+    monkeypatch.setattr(h.state, "save", record_save)
+    h.service.reconcile()
+    assert len(saves) == 1
+    stored = SyncState(h.state.path)
+    assert stored.jobs[key].uncertain
+    assert stored.jobs[key].due == h.now[0] + 30
+    assert stored.jobs[identity("db-a", "other")].container == other
+    assert stored.jobs[identity("db-a", "missing")].container.status == "removed"
+
+
 def test_failed_snapshot_never_marks_history_removed(harness):
     h = harness
     h.state.managed[identity("db-a", "web")] = ManagedContainer("db-a", h.container, "page-a")
@@ -366,6 +396,23 @@ def test_failed_snapshot_never_marks_history_removed(harness):
     h.notion.update_page.assert_not_called()
     assert h.state.managed[identity("db-a", "web")].container.status == "running"
     assert h.service.snapshot_due == 1030
+
+
+def test_snapshot_storage_failure_prevents_notion_requests(harness, monkeypatch):
+    h = harness
+    h.state.save()
+
+    def fail_save(*args, **kwargs):
+        raise OSError("snapshot save failed")
+
+    monkeypatch.setattr("src.sync_state.write_json", fail_save)
+    h.service.request_snapshot()
+    with pytest.raises(OSError, match="snapshot save failed"):
+        h.service.tick()
+
+    h.notion.ensure_status_schema.assert_not_called()
+    h.notion.find_page_id.assert_not_called()
+    assert not SyncState(h.state.path).jobs
 
 
 def test_snapshot_inspect_race_does_not_mark_listed_id_removed(harness):
